@@ -164,7 +164,7 @@ class PaSingleTokenRunner:
         return cl.kernels(
             src,
             f'''-cmc -Qxcm_jit_option=""
-                        -mCM_printregusage -mdump_asm -g2
+                        -mdump_asm -g2
                         -Qxcm_register_file_size=256 -I{cwd}
                         -DHEADS_NUM={num_heads} -DKV_HEADS_NUM={num_kv_heads} -DHEAD_SIZE={head_size}
                         -DQ_STEP=32 -DKV_STEP={kv_step}

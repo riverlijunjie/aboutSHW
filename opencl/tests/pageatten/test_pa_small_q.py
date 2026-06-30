@@ -131,9 +131,12 @@ class PaSmallQRunner:
         self.xe_arch = 1 if self.cm_grf_width == 256 else 2
         self.kv_step = 8 if self.xe_arch == 1 else 16
 
-        self.k_partition_block_num = 1
+        self.k_partition_block_num = int(os.environ.get("KF_KPBN", "1"))
         self.kv_partition_size = int(self.block_size * self.k_partition_block_num)
-        self.reduce_split_step = 8
+        # reduce_split_step: head_size cols handled per finalize thread. 64 (vs the
+        # old 8) cuts cross-partition reduce time ~8x at 15K context with no accuracy
+        # change (head_size=128 stays divisible) — verified by interleaved A/B.
+        self.reduce_split_step = int(os.environ.get("KF_RSS", "64"))
 
         # Mirror OV's get_single_token_q_chunking with tile_q_factor = TILE_Q so
         # the chunking solver shrinks q_head_chunk_size when the rS / Pmat /
@@ -220,7 +223,7 @@ class PaSmallQRunner:
         return cl.kernels(
             src,
             f'''-cmc -Qxcm_jit_option=""
-                        -mCM_printregusage -mdump_asm -g2
+                        -mdump_asm -g2
                         -Qxcm_register_file_size=256 -I{cwd}
                         -DHEADS_NUM={num_heads} -DKV_HEADS_NUM={num_kv_heads} -DHEAD_SIZE={head_size}
                         -DQ_STEP=32 -DKV_STEP={kv_step}

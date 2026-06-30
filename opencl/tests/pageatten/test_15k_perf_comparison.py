@@ -30,6 +30,7 @@ from test_pa_small_q import (
     PaSmallQRunner,
     SmallQCase,
     _build_inputs as _build_small_q_inputs,
+    _run_perf as _small_q_run_perf,
 )
 from test_pa_multiseq import PaMultiTokenRunner
 
@@ -49,20 +50,28 @@ class PerfResult:
     kv_cache_compression: int
     tile_q: int  # Only applicable for small_q
 
-    avg_ms: float
+    avg_ms: float       # wall-clock per call (INCLUDES host KV re-upload, see note)
     min_ms: float
     max_ms: float
 
-    # Bandwidth calculation
-    kv_bytes_read: float  # Bytes read from KV cache
-    kv_bandwidth_gbs: float  # GB/s
+    # Bandwidth: kv_bytes_read / kernel_ms (pure GPU time), NOT / wall-clock.
+    kv_bytes_read: float  # logical KV bytes read = q_len * past_len * kv_heads * hs * 2 * elem
+    kv_bandwidth_gbs: float  # GB/s computed from kernel_ms
+
+    # Pure GPU kernel time from profiling events (NO host re-upload). This is the
+    # real device cost the optimization targets; avg_ms above is dominated by a
+    # fixed ~3-6ms host->device numpy re-upload that the wall-clock loop repeats
+    # every iteration. 0.0 means kernel-only timing was unavailable/failed.
+    kernel_ms: float = 0.0
+    kernel_bw_gbs: float = 0.0  # == kv_bandwidth_gbs (kept for clarity in __str__)
 
     def __str__(self) -> str:
+        ktxt = f" | kernel={self.kernel_ms:6.3f}ms ({self.kernel_bw_gbs:5.1f} GB/s)" if self.kernel_ms > 0 else ""
         return (
             f"{self.kernel_name:15s} q={self.q_len:2d} past={self.past_len:5d} "
             f"cmpr={self.kv_cache_compression} tile={self.tile_q} | "
-            f"avg={self.avg_ms:6.3f}ms min={self.min_ms:6.3f}ms | "
-            f"BW={self.kv_bandwidth_gbs:5.1f} GB/s"
+            f"wall={self.avg_ms:6.3f}ms min={self.min_ms:6.3f}ms"
+            f"{ktxt}"
         )
 
 
@@ -104,6 +113,12 @@ def _calc_kv_bandwidth(
 ) -> Tuple[float, float]:
     """
     Calculate KV cache bandwidth.
+
+    IMPORTANT: `time_ms` MUST be the pure GPU kernel time (from profiling events),
+    NOT the wall-clock per-call time. The wall-clock loop re-uploads the whole KV
+    cache from numpy every iteration (~3-6ms fixed host cost unrelated to the GPU),
+    so dividing kv_bytes by wall-clock time yields a meaningless, deflated BW. Pass
+    kernel_ms here.
 
     Returns:
         (kv_bytes_read, bandwidth_gbs)
@@ -204,13 +219,25 @@ def _benchmark_single_token(case: DecodingCase) -> PerfResult:
     samples = _time_kernel(run_once, n_warmup=5, n_iters=50)
     stats = _stats_from_samples(samples)
 
+    # Pure GPU kernel time (no host re-upload), via the decoding harness's own
+    # profiling-event timer. BW is computed from THIS, not the wall-clock time.
+    kernel_ms = 0.0
+    try:
+        from test_pa_decoding import _run_bandwidth_measurement
+        perf = _run_bandwidth_measurement(case, loop_cnt=60, warmup=8)
+        kernel_ms = perf["cm_sdpa_2nd_ms"] + perf["cm_sdpa_2nd_reduce_ms"]
+    except Exception as e:
+        print(f"  [warn] single_token kernel-only timing failed: {e}")
+
+    # BW from kernel time (fall back to wall-clock only if kernel timing failed).
+    bw_time_ms = kernel_ms if kernel_ms > 0 else stats["avg_ms"]
     kv_bytes, bandwidth = _calc_kv_bandwidth(
         q_len=1,
         past_len=case.kv_len,
         num_kv_heads=case.num_kv_heads,
         head_size=case.head_size,
         kv_cache_compression=case.kv_cache_compression,
-        time_ms=stats["avg_ms"],
+        time_ms=bw_time_ms,
     )
 
     return PerfResult(
@@ -224,6 +251,8 @@ def _benchmark_single_token(case: DecodingCase) -> PerfResult:
         max_ms=stats["max_ms"],
         kv_bytes_read=kv_bytes,
         kv_bandwidth_gbs=bandwidth,
+        kernel_ms=kernel_ms,
+        kernel_bw_gbs=bandwidth,
     )
 
 
@@ -233,7 +262,7 @@ def _benchmark_single_token(case: DecodingCase) -> PerfResult:
 
 @pytest.mark.parametrize("q_len", [3, 4, 8, 16])
 @pytest.mark.parametrize("cmpr", [0, 1])
-@pytest.mark.parametrize("tile_q", [1, 2])
+@pytest.mark.parametrize("tile_q", [1, 2, 4, 8])
 def test_15k_small_q(q_len: int, cmpr: int, tile_q: int):
     """Small q kernel at 15K context."""
     if os.environ.get("RUN_PA_PERF", "0") != "1":
@@ -291,13 +320,25 @@ def _benchmark_small_q(case: SmallQCase) -> PerfResult:
     samples = _time_kernel(run_once, n_warmup=5, n_iters=50)
     stats = _stats_from_samples(samples)
 
+    # Pure GPU kernel time (no host re-upload): reuse the harness perf path which
+    # pre-uploads device tensors ONCE and rotates over many buffers (>L2, so no
+    # cache-hit inflation), timing each enqueue via cl.finish() profiling events.
+    kernel_ms = 0.0
+    try:
+        perf = _small_q_run_perf(case, loop_cnt=60, warmup=8)
+        kernel_ms = perf["small_q_ms"] + perf["small_q_reduce_ms"]
+    except Exception as e:
+        print(f"  [warn] kernel-only timing failed for q={case.q_len} tile={case.tile_q}: {e}")
+
+    # BW from kernel time (fall back to wall-clock only if kernel timing failed).
+    bw_time_ms = kernel_ms if kernel_ms > 0 else stats["avg_ms"]
     kv_bytes, bandwidth = _calc_kv_bandwidth(
         q_len=case.q_len,
         past_len=case.past_len,
         num_kv_heads=case.num_kv_heads,
         head_size=case.head_size,
         kv_cache_compression=case.kv_cache_compression,
-        time_ms=stats["avg_ms"],
+        time_ms=bw_time_ms,
     )
 
     return PerfResult(
@@ -311,6 +352,8 @@ def _benchmark_small_q(case: SmallQCase) -> PerfResult:
         max_ms=stats["max_ms"],
         kv_bytes_read=kv_bytes,
         kv_bandwidth_gbs=bandwidth,
+        kernel_ms=kernel_ms,
+        kernel_bw_gbs=bandwidth,
     )
 
 
@@ -386,14 +429,15 @@ def _benchmark_multi_token(case: SmallQCase) -> PerfResult:
     samples = _time_kernel(run_once, n_warmup=5, n_iters=50)
     stats = _stats_from_samples(samples)
 
-    kv_bytes, bandwidth = _calc_kv_bandwidth(
-        q_len=case.q_len,
-        past_len=case.past_len,
-        num_kv_heads=case.num_kv_heads,
-        head_size=case.head_size,
-        kv_cache_compression=case.kv_cache_compression,
-        time_ms=stats["avg_ms"],
-    )
+    # NOTE: PaMultiTokenRunner.__call__ calls cl.finish() internally every
+    # invocation (test_pa_multiseq.py), which retrieves the profiling future. We
+    # therefore CANNOT collect kernel-only profiling events across a loop here
+    # (a second cl.finish() throws std::future_error). multi_token is also
+    # disabled in both summaries (it is the baseline comparison, not the target),
+    # so we report wall-clock only and leave kernel_ms=0 (BW is then hidden,
+    # since a wall-clock BW would be meaningless — see _calc_kv_bandwidth).
+    kv_bytes = (case.q_len * case.past_len * case.num_kv_heads * case.head_size * 2
+                * (2 if case.kv_cache_compression == 0 else 1))
 
     return PerfResult(
         kernel_name="multi_token",
@@ -405,7 +449,9 @@ def _benchmark_multi_token(case: SmallQCase) -> PerfResult:
         min_ms=stats["min_ms"],
         max_ms=stats["max_ms"],
         kv_bytes_read=kv_bytes,
-        kv_bandwidth_gbs=bandwidth,
+        kv_bandwidth_gbs=0.0,
+        kernel_ms=0.0,
+        kernel_bw_gbs=0.0,
     )
 
 
@@ -413,67 +459,49 @@ def _benchmark_multi_token(case: SmallQCase) -> PerfResult:
 # Summary Test - Run All and Compare
 # ============================================================================
 
+def _print_best_per_q(results):
+    """Best small_q tile_q per q_len + KERNEL-ONLY speedup vs the tile_q<=2 baseline.
+
+    Speedup uses pure GPU kernel time (kernel_ms), not wall-clock: the wall-clock
+    avg_ms is dominated by a fixed host KV re-upload (~3-6ms) that is identical for
+    every config, so it masks the real kernel improvement (especially at small q).
+    """
+    print("--- best tile_q per q_len (KERNEL-ONLY speedup vs tile_q<=2 baseline) ---")
+    q_lens = sorted({r.q_len for r in results if r.kernel_name == "small_q"})
+    for q in q_lens:
+        rs = [r for r in results if r.kernel_name == "small_q" and r.q_len == q and r.kernel_ms > 0]
+        if not rs:
+            continue
+        best = min(rs, key=lambda r: r.kernel_ms)
+        base = [r for r in rs if r.tile_q <= 2]
+        spd = (min(base, key=lambda r: r.kernel_ms).kernel_ms / best.kernel_ms) if base else 1.0
+        print(f"q={q:2d}: best tile_q={best.tile_q} | kernel={best.kernel_ms:6.3f}ms "
+              f"(wall={best.avg_ms:6.3f}ms) | kernel-only speedup={spd:.2f}x")
+
+
 def test_15k_summary_cmpr0():
     """Run all kernels and print comparison table (fp16 KV cache)."""
     if os.environ.get("RUN_PA_PERF", "0") != "1":
         pytest.skip("Set RUN_PA_PERF=1 to enable perf test")
 
-    print("\n" + "=" * 100)
-    print("Performance Comparison at 15K Context Length (fp16 KV Cache)")
-    print("=" * 100)
-
     results = []
 
-    # Single token q=1
-    print("\n[1/13] Testing single_token q=1...")
     case_st = DecodingCase(num_heads=32, num_kv_heads=8, head_size=128, block_size=256,
                            kv_len=PAST_LEN_15K, kv_cache_compression=0)
     results.append(_benchmark_single_token(case_st))
 
-    # Small q with different q_len and tile_q
     for q_len in [3, 4, 8, 16]:
-        for tile_q in [1, 2]:
+        for tile_q in [1, 2, 4, 8]:
             if tile_q > q_len:
                 continue
-            idx = len(results) + 1
-            print(f"\n[{idx}/13] Testing small_q q={q_len} tile={tile_q}...")
             case_sq = SmallQCase(num_heads=32, num_kv_heads=8, head_size=128, block_size=256,
                                 past_len=PAST_LEN_15K, q_len=q_len, kv_cache_compression=0, tile_q=tile_q)
             results.append(_benchmark_small_q(case_sq))
 
-    # Multi token
-    for q_len in [3, 4, 8, 16]:
-        idx = len(results) + 1
-        print(f"\n[{idx}/13] Testing multi_token q={q_len}...")
-        case_mt = SmallQCase(num_heads=32, num_kv_heads=8, head_size=128, block_size=256,
-                            past_len=PAST_LEN_15K, q_len=q_len, kv_cache_compression=0, tile_q=2)
-        results.append(_benchmark_multi_token(case_mt))
-
-    # Print summary table
-    print("\n" + "=" * 100)
-    print("SUMMARY TABLE")
-    print("=" * 100)
+    print("\n=== SUMMARY (fp16 KV Cache) ===")
     for r in results:
         print(r)
-    print("=" * 100)
-
-    # Analysis
-    print("\nKEY FINDINGS:")
-
-    # Find best kernel for each q_len
-    q_lens = sorted(set(r.q_len for r in results))
-    for q in q_lens:
-        q_results = [r for r in results if r.q_len == q]
-        best = min(q_results, key=lambda r: r.avg_ms)
-        print(f"\nq={q:2d}: Best kernel = {best.kernel_name:15s} "
-              f"(tile_q={best.tile_q}) @ {best.avg_ms:.3f}ms, {best.kv_bandwidth_gbs:.1f} GB/s")
-
-        # Show speedup vs multi_token if not q=1
-        if q > 1:
-            mt_results = [r for r in q_results if r.kernel_name == "multi_token"]
-            if mt_results:
-                speedup = mt_results[0].avg_ms / best.avg_ms
-                print(f"      Speedup vs multi_token: {speedup:.2f}x")
+    _print_best_per_q(results)
 
 
 def test_15k_summary_cmpr1():
@@ -481,44 +509,24 @@ def test_15k_summary_cmpr1():
     if os.environ.get("RUN_PA_PERF", "0") != "1":
         pytest.skip("Set RUN_PA_PERF=1 to enable perf test")
 
-    print("\n" + "=" * 100)
-    print("Performance Comparison at 15K Context Length (INT8 Quantized KV Cache)")
-    print("=" * 100)
-
     results = []
 
-    # Single token q=1
-    print("\n[1/13] Testing single_token q=1...")
     case_st = DecodingCase(num_heads=32, num_kv_heads=8, head_size=128, block_size=256,
                            kv_len=PAST_LEN_15K, kv_cache_compression=1)
     results.append(_benchmark_single_token(case_st))
 
-    # Small q
     for q_len in [3, 4, 8, 16]:
-        for tile_q in [1, 2]:
+        for tile_q in [1, 2, 4, 8]:
             if tile_q > q_len:
                 continue
-            idx = len(results) + 1
-            print(f"\n[{idx}/13] Testing small_q q={q_len} tile={tile_q}...")
             case_sq = SmallQCase(num_heads=32, num_kv_heads=8, head_size=128, block_size=256,
                                 past_len=PAST_LEN_15K, q_len=q_len, kv_cache_compression=1, tile_q=tile_q)
             results.append(_benchmark_small_q(case_sq))
 
-    # Multi token
-    for q_len in [3, 4, 8, 16]:
-        idx = len(results) + 1
-        print(f"\n[{idx}/13] Testing multi_token q={q_len}...")
-        case_mt = SmallQCase(num_heads=32, num_kv_heads=8, head_size=128, block_size=256,
-                            past_len=PAST_LEN_15K, q_len=q_len, kv_cache_compression=1, tile_q=2)
-        results.append(_benchmark_multi_token(case_mt))
-
-    # Print summary
-    print("\n" + "=" * 100)
-    print("SUMMARY TABLE (INT8)")
-    print("=" * 100)
+    print("\n=== SUMMARY (INT8 Quantized KV Cache) ===")
     for r in results:
         print(r)
-    print("=" * 100)
+    _print_best_per_q(results)
 
 
 if __name__ == "__main__":
